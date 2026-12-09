@@ -68,9 +68,112 @@ async function getSocketUidByPort() {
   return uidByPort;
 }
 
+// Fetches /containers/json from a Docker socket, resolving "" on any failure
+function fetchDockerContainers(socketPath, cancellable) {
+  return new Promise((resolve) => {
+    let connection = null;
+    let fail = () => {
+      connection?.close(null);
+      resolve("");
+    };
+
+    let onRead = (buffer, res) => {
+      try {
+        buffer.splice_finish(res);
+        let response = new TextDecoder().decode(
+          buffer.steal_as_bytes().toArray(),
+        );
+        let [head, ...body] = response.split("\r\n\r\n");
+        connection.close(null);
+        resolve(/^HTTP\/1\.\d 200 /.test(head) ? body.join("\r\n\r\n") : "");
+      } catch (e) {
+        fail();
+      }
+    };
+
+    let onWrite = (output, res) => {
+      try {
+        output.write_all_finish(res);
+        let buffer = Gio.MemoryOutputStream.new_resizable();
+        let flags =
+          Gio.OutputStreamSpliceFlags.CLOSE_SOURCE |
+          Gio.OutputStreamSpliceFlags.CLOSE_TARGET;
+        let input = connection.get_input_stream();
+        buffer.splice_async(
+          input,
+          flags,
+          GLib.PRIORITY_DEFAULT,
+          cancellable,
+          onRead,
+        );
+      } catch (e) {
+        fail();
+      }
+    };
+
+    let onConnect = (client, res) => {
+      try {
+        connection = client.connect_finish(res);
+        let request = new TextEncoder().encode(
+          "GET /containers/json HTTP/1.0\r\n\r\n",
+        );
+        let output = connection.get_output_stream();
+        output.write_all_async(
+          request,
+          GLib.PRIORITY_DEFAULT,
+          cancellable,
+          onWrite,
+        );
+      } catch (e) {
+        fail();
+      }
+    };
+
+    try {
+      let client = new Gio.SocketClient({ timeout: 2 });
+      let address = Gio.UnixSocketAddress.new(socketPath);
+      client.connect_async(address, cancellable, onConnect);
+    } catch (e) {
+      fail();
+    }
+  });
+}
+
+// Maps published host TCP ports to container names from a Docker /containers/json response
+export function parseDockerContainers(json) {
+  let dockerNames = {};
+  try {
+    for (let container of JSON.parse(json)) {
+      let name = (container.Names?.[0] || "").replace(/^\//, "");
+      if (!name) continue;
+      for (let mapping of container.Ports || []) {
+        if (mapping.PublicPort && mapping.Type === "tcp")
+          dockerNames[mapping.PublicPort] = name;
+      }
+    }
+  } catch (e) {}
+  return dockerNames;
+}
+
+// Looks up container names for published ports via the rootful and rootless Docker sockets
+async function getDockerNames(cancellable) {
+  let socketPaths = [
+    "/var/run/docker.sock",
+    GLib.build_filenamev([GLib.get_user_runtime_dir(), "docker.sock"]),
+  ];
+  let dockerNames = {};
+  for (let socketPath of socketPaths) {
+    if (!GLib.file_test(socketPath, GLib.FileTest.EXISTS)) continue;
+    let json = await fetchDockerContainers(socketPath, cancellable);
+    Object.assign(dockerNames, parseDockerContainers(json));
+  }
+  return dockerNames;
+}
+
 export async function getActiveDevPorts(cancellable = null) {
   const uidMap = await getUidMap();
   const uidByPort = await getSocketUidByPort();
+  const dockerNames = await getDockerNames(cancellable);
   return new Promise((resolve) => {
     try {
       let proc = new Gio.Subprocess({
@@ -95,7 +198,7 @@ export async function getActiveDevPorts(cancellable = null) {
         }
         try {
           let [, stdout] = proc.communicate_utf8_finish(res);
-          resolve(parseSsOutput(stdout || "", uidMap, uidByPort));
+          resolve(parseSsOutput(stdout || "", uidMap, uidByPort, dockerNames));
         } catch (e) {
           resolve([]);
         }
@@ -115,7 +218,7 @@ function normalizeAddress(rawAddress) {
   return address;
 }
 
-function parseSsOutput(output, uidMap, uidByPort) {
+export function parseSsOutput(output, uidMap, uidByPort, dockerNames = {}) {
   if (!output) return [];
   let lines = output.trim().split("\n");
   let activePorts = [];
@@ -156,6 +259,10 @@ function parseSsOutput(output, uidMap, uidByPort) {
 
     if (line.includes("docker.service") && processName === "Unknown") {
       processName = "Docker";
+    }
+
+    if (dockerNames[port]) {
+      processName = `Docker: ${dockerNames[port]}`;
     }
 
     let uid = uidByPort[port];
